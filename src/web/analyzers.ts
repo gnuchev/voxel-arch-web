@@ -326,8 +326,8 @@ export function analyzeSeaVillaQuality(state: Uint8Array, chars: string, FX: num
   }
 
   // Ensure "all floors connected with stairs":
-  // For each consecutive usable floor pair (z, z+1), require at least one XY column where
-  // 'o' exists at both z and z+1 and each is adjacent to 'E' on its slice.
+  // For each consecutive usable floor pair (z, z+1), require at least one angled link:
+  // an 'o' at (x,y,z) and an 'o' at a 4-neighbor (x±1,y or x,y±1) on slice z+1.
   const isEAdj = (x:number,y:number,z:number) => {
     const isE = (xx:number,yy:number) => xx>=0 && yy>=0 && xx<FX && yy<FY && chars.charAt(state[idx(xx,yy,z,FX,FY)]) === 'E';
     return isE(x,y) || isE(x+1,y) || isE(x-1,y) || isE(x,y+1) || isE(x,y-1);
@@ -335,11 +335,14 @@ export function analyzeSeaVillaQuality(state: Uint8Array, chars: string, FX: num
   const hasStairLink = (z:number) => {
     if (z < 0 || z+1 >= FZ) return false;
     for (let y=0; y<FY; y++) for (let x=0; x<FX; x++) {
-      const o1 = chars.charAt(state[idx(x,y,z,FX,FY)]) === 'o';
-      if (!o1) continue;
-      const o2 = chars.charAt(state[idx(x,y,z+1,FX,FY)]) === 'o';
-      if (!o2) continue;
-      if (isEAdj(x,y,z) && isEAdj(x,y,z+1)) return true;
+      if (chars.charAt(state[idx(x,y,z,FX,FY)]) !== 'o') continue;
+      const candidates: [number,number][] = [[x+1,y],[x-1,y],[x,y+1],[x,y-1]];
+      for (const [nx,ny] of candidates) {
+        if (nx<0||ny<0||nx>=FX||ny>=FY) continue;
+        if (chars.charAt(state[idx(nx,ny,z+1,FX,FY)]) === 'o') {
+          if (isEAdj(x,y,z) && isEAdj(nx,ny,z+1)) return true;
+        }
+      }
     }
     return false;
   };
@@ -412,24 +415,30 @@ export function analyzeSeaVillaQuality(state: Uint8Array, chars: string, FX: num
 }
 
 export function countSeaVillaStairs(state: Uint8Array, chars: string, FX: number, FY: number, FZ: number): number {
-  // Heuristic tuned to SeaVilla.xml pipeline:
-  // - 'O' is converted to 'o' later (see PRL in="O" out="o").
-  // - 'i' becomes 'E' at the end (final colors). Ladders/stairs go through 'i'.
-  // We count XY columns that contain both 'o' and 'E' across any Z slices.
-  let total = 0;
-  for (let y = 0; y < FY; y++) {
-    for (let x = 0; x < FX; x++) {
-      let hasO = false;
-      let hasE = false;
-      for (let z = 0; z < FZ && !(hasO && hasE); z++) {
-        const ch = chars.charAt(state[idx(x, y, z, FX, FY)]);
-        if (ch === 'o') hasO = true;
-        if (ch === 'E') hasE = true;
+  // Count only walkable angled stair links: an 'o' at (x,y,z) and an 'o' at a 4-neighbor on z+1,
+  // both adjacent to 'E' on their respective floors.
+  const inb = (x:number,y:number) => x>=0 && y>=0 && x<FX && y<FY;
+  const isO = (x:number,y:number,z:number) => chars.charAt(state[idx(x,y,z,FX,FY)]) === 'o';
+  const isEAdj = (x:number,y:number,z:number) => {
+    const isE = (xx:number,yy:number) => inb(xx,yy) && chars.charAt(state[idx(xx,yy,z,FX,FY)]) === 'E';
+    return isE(x,y) || isE(x+1,y) || isE(x-1,y) || isE(x,y+1) || isE(x,y-1);
+  };
+  let links = 0;
+  for (let z=0; z<FZ-1; z++) {
+    for (let y=0; y<FY; y++) {
+      for (let x=0; x<FX; x++) {
+        if (!isO(x,y,z)) continue;
+        const cand: [number,number][] = [[x+1,y],[x-1,y],[x,y+1],[x,y-1]];
+        for (const [nx,ny] of cand) {
+          if (!inb(nx,ny)) continue;
+          if (isO(nx,ny,z+1) && isEAdj(x,y,z) && isEAdj(nx,ny,z+1)) {
+            links++;
+          }
+        }
       }
-      if (hasO && hasE) total++;
     }
   }
-  return total;
+  return links;
 }
 
 export function countModernHouseWindowsFirstFloor(state: Uint8Array, chars: string, FX: number, FY: number, FZ: number) {
@@ -460,10 +469,13 @@ export function analyze(modelName: string, state: Uint8Array, chars: string, FX:
     if (val !== constraints.windowsFirstFloor) res.ok = false;
   }
 
-  if (constraints?.stairs !== undefined && name.includes("seavilla")) {
-    const val = countSeaVillaStairs(state, chars, FX, FY, FZ);
-    res.details.stairs = val;
-    if (val !== constraints.stairs) res.ok = false;
+  if (name.includes("seavilla")) {
+    const walkable = countSeaVillaStairs(state, chars, FX, FY, FZ);
+    res.details.sv_stair_walkable_links = walkable;
+    if (constraints?.stairs !== undefined) {
+      res.details.stairs = walkable;
+      if (walkable !== constraints.stairs) res.ok = false;
+    }
   }
 
   // SeaVilla quality checks always apply (connectivity + coverage + per-floor deck checks)

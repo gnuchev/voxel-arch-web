@@ -21,6 +21,9 @@ export class Interpreter {
     public readonly first: number[] = [];
     public counter = 0;
 
+    // Optional hook to stamp pre-seed state (inference) after clear() and before any rules run
+    public applyPreSeed?: (grid: Grid) => void;
+
     public static async load(
         elem: Element,
         MX: number,
@@ -72,6 +75,11 @@ export class Interpreter {
                 (this.grid.MY >>> 1) * this.grid.MX +
                 (this.grid.MZ >>> 1) * this.grid.MX * this.grid.MY;
             this.grid.state[center] = 1;
+        }
+
+        // Allow caller to stamp inferred seeds (e.g., towers) before rules execute
+        if (typeof this.applyPreSeed === 'function') {
+            try { this.applyPreSeed(this.grid); } catch (e) { console.warn('applyPreSeed error', e); }
         }
 
         this.changes.splice(0, this.changes.length);

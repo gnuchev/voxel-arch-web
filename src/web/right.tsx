@@ -8,6 +8,8 @@ import { Helper } from "../helpers/helper";
 import { ConvolutionRule, RuleNode } from "../mj-nodes";
 import { Observation } from "../observation";
 import { Program } from "./program";
+import { generateForSeed, searchTopSeeds } from "./generate";
+import { IsometricRenderer, BitmapRenderer } from "../render";
 import { Rule } from "../rule";
 import {
     ConvChainState,
@@ -18,41 +20,266 @@ import {
     RuleState,
 } from "./state";
 
-const Palette = observer(() => {
-    const model = useContext(ProgramContext).instance;
-    const colors = model.renderer.colorHex;
-    const chars = model.renderer.characters;
-    const [RAF, setRAF] = useState(0);
+// Replaced Palette with Generations panel
+
+type GenItem = { seed:number; img:string; accepted:boolean; score:number; details:Record<string, number> };
+type Generation = { id:string; time:number; model:string; req:any; items:GenItem[] };
+
+const Top4Gallery = observer(() => {
+    const prog = useContext(ProgramContext);
+    const [groups, setGroups] = useState<Generation[]>([]);
+    const [items, setItems] = useState<GenItem[]>([]); // fallback current top4 if groups empty
+    const [busy, setBusy] = useState(false);
+
+    useEffect(() => {
+        const updateTop4 = () => {
+            const arr = (window as any).__MJ_TOP4 as GenItem[] | undefined;
+            if (Array.isArray(arr)) setItems(arr);
+        };
+        const updateGenerations = () => {
+            const gens = (window as any).__MJ_GENERATIONS as Generation[] | undefined;
+            if (Array.isArray(gens)) setGroups([...gens]);
+        };
+        updateTop4();
+        updateGenerations();
+        window.addEventListener('mj-top4-updated', updateTop4);
+        window.addEventListener('mj-generations-updated', updateGenerations);
+        return () => {
+            window.removeEventListener('mj-top4-updated', updateTop4);
+            window.removeEventListener('mj-generations-updated', updateGenerations);
+        };
+    }, []);
+
+
+    const showSeedFor = async (reqUse: any, item: GenItem) => {
+        const req = reqUse || (window as any).__MJ_LASTREQ;
+        if (!req) return;
+        setBusy(true);
+        try {
+            if (!prog.instance || prog.instance.name !== req.model) {
+                const newModel = Program.load(req.model);
+                const ok = await newModel?.load();
+                if (!ok) return;
+            }
+            const out = await generateForSeed(req, item.seed);
+            if (!out) return;
+            const model = prog.instance;
+            const [state, chars, FX, FY, FZ] = [out.state, out.chars, out.FX, out.FY, out.FZ];
+            model.renderer.setCharacters(chars);
+            model.renderer.update(FX, FY, FZ);
+            model.renderer.render(state);
+        } finally {
+            setBusy(false);
+        }
+    };
 
     return (
-        <div id="palette-container">
-            <h4>Palette</h4>
-            <div>
-                {colors.map((v, k) => (
-                    <input
-                        key={k}
-                        type="color"
-                        defaultValue={v}
-                        onChange={(e) => {
-                            if (RAF) cancelAnimationFrame(RAF);
-                            setRAF(
-                                requestAnimationFrame(() => {
-                                    const rgba = Helper.hex2rgba(
-                                        e.target.value
-                                    );
-                                    model.renderer.updateSymbol(
-                                        chars.charAt(k),
-                                        rgba
-                                    );
-                                    model.renderer.updateColors();
-                                    setRAF(0);
-                                })
-                            );
-                        }}
-                        data-tip={chars.charAt(k)}
-                    />
+        <div id="top4-container">
+            <h4>Generations</h4>
+            {groups.length > 0 ? (
+                <div style={{ display:'flex', flexDirection:'column', gap: 12, marginTop: 8 }}>
+                    {groups.map((b) => (
+                        <div key={b.id} style={{ border:'1px solid #444', borderRadius:6, padding:8 }}>
+                            <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center' }}>
+                                <div style={{ fontWeight: 600 }}>{b.model}</div>
+                                <small style={{ opacity:0.7 }}>{new Date(b.time).toLocaleString()}</small>
+                            </div>
+                            <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:8, marginTop:8 }}>
+                                {b.items.map((g) => (
+                                    <div key={g.seed} style={{ border:'1px solid #ddd', borderRadius:6, overflow:'hidden', cursor: busy ? 'wait':'pointer' }} onClick={() => !busy && showSeedFor(b.req, g)}>
+                                        <img src={g.img} style={{ width:'100%', display:'block' }} />
+                                        <div style={{ padding:6, fontSize:12 }}>
+                                            <div><strong>Seed</strong>: {g.seed}</div>
+                                            <div><strong>Accepted</strong>: {String(g.accepted)}</div>
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                    ))}
+                </div>
+            ) : (
+                items.length > 0 ? (
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginTop:8 }}>
+                        {items.map((g) => (
+                            <div key={g.seed} style={{ border: '1px solid #ddd', borderRadius: 6, overflow: 'hidden', cursor: busy ? 'wait' : 'pointer' }}
+                                onClick={() => !busy && showSeedFor((window as any).__MJ_LASTREQ, g)}>
+                                <img src={g.img} style={{ width: '100%', display: 'block' }} />
+                                <div style={{ padding: 6, fontSize: 12 }}>
+                                    <div><strong>Seed</strong>: {g.seed}</div>
+                                    <div><strong>Accepted</strong>: {String(g.accepted)}</div>
+                                </div>
+                            </div>
+                        ))}
+                    </div>
+                ) : (
+                    <div style={{ opacity: 0.6, paddingTop: 8 }}>No generations yet. Generate to populate.</div>
+                )
+            )}
+        </div>
+    );
+});
+
+// Batches: group of Top-4 results per generation
+const BatchesPanel = observer(() => {
+    const prog = useContext(ProgramContext);
+    const [batches, setBatches] = useState<Array<{ id:string; time:number; model:string; req:any; items:Array<{ seed:number; img:string; score:number; accepted:boolean; details:Record<string, number> }> }>>([]);
+    const [busy, setBusy] = useState(false);
+    const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+
+    useEffect(() => {
+        const pull = () => {
+            const arr = (window as any).__MJ_BATCHES as typeof batches | undefined;
+            if (Array.isArray(arr)) setBatches([...arr]);
+        };
+        pull();
+        const onEvt = () => pull();
+        window.addEventListener('mj-batches-updated', onEvt);
+        return () => window.removeEventListener('mj-batches-updated', onEvt);
+    }, []);
+
+    const open = async (entry: { req:any; seed:number; img?:string }) => {
+        const req = entry?.req;
+        if (!req) return;
+        setBusy(true);
+        try {
+            if (!prog.instance || prog.instance.name !== req.model) {
+                const newModel = Program.load(req.model);
+                const ok = await newModel?.load();
+                if (!ok) return;
+            }
+            const out = await generateForSeed(req, entry.seed);
+            if (!out) return;
+            const model = prog.instance;
+            const [state, chars, FX, FY, FZ] = [out.state, out.chars, out.FX, out.FY, out.FZ];
+            model.renderer.setCharacters(chars);
+            model.renderer.update(FX, FY, FZ);
+            model.renderer.render(state);
+            // no history in the simplified UI
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    const toggle = (id: string) => setExpanded((m) => ({ ...m, [id]: !m[id] }));
+
+    return (
+        <div id="batches-container" style={{ padding: '10px 20px' }}>
+            <h4 style={{ marginTop: 0 }}>Generations</h4>
+            {batches.length === 0 && (
+                <div style={{ opacity: 0.6 }}>No generations yet. Generate to populate.</div>
+            )}
+            <div style={{ display:'flex', flexDirection:'column', gap: 12 }}>
+                {batches.map((b) => (
+                    <div key={b.id} style={{ border:'1px solid #444', borderRadius: 6, padding: 8 }}>
+                        <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', gap: 8 }}>
+                            <div style={{ overflow:'hidden', textOverflow:'ellipsis' }}>
+                                <div style={{ fontWeight: 600 }}>{b.model}</div>
+                                {b.req?.__prompt && (
+                                    <div style={{ opacity:0.8, fontSize:12, whiteSpace:'nowrap', overflow:'hidden', textOverflow:'ellipsis' }} title={b.req.__prompt}>
+                                        {b.req.__prompt}
+                                    </div>
+                                )}
+                                <div style={{ opacity:0.6, fontSize:12 }}>{new Date(b.time).toLocaleString()}</div>
+                            </div>
+                            <button onClick={() => toggle(b.id)} data-tip="Toggle details">{expanded[b.id] ? 'Hide' : 'Details'}</button>
+                        </div>
+                        {expanded[b.id] && (
+                            <div style={{ fontSize:12, opacity:0.9, marginTop:6 }}>
+                                <div><strong>Constraints</strong>: {b.req?.constraints ? JSON.stringify(b.req.constraints) : '—'}</div>
+                            </div>
+                        )}
+                        <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:8, marginTop:8 }}>
+                            {b.items.map((it, idx) => (
+                                <div key={it.seed} style={{ border:'1px solid #333', borderRadius:6, overflow:'hidden', cursor: busy ? 'wait':'pointer' }}
+                                     onClick={() => !busy && open({ req: b.req, seed: it.seed })}>
+                                    <img src={it.img} style={{ width:'100%', display:'block' }} />
+                                    <div style={{ padding:6, fontSize:12 }}>
+                                        <div><strong>Seed</strong>: {it.seed}</div>
+                                        <div>Accepted: {String(it.accepted)}</div>
+                                        {expanded[b.id] && it.details && (
+                                            <div style={{ marginTop:4 }}>
+                                                <div style={{ fontWeight:600 }}>Analyzers</div>
+                                                <ul style={{ margin:0, paddingLeft:16 }}>
+                                                    {Object.entries(it.details).map(([k,v]) => (
+                                                        <li key={k}>{k}: {String(v)}</li>
+                                                    ))}
+                                                </ul>
+                                            </div>
+                                        )}
+                                    </div>
+                                </div>
+                            ))}
+                        </div>
+                    </div>
                 ))}
             </div>
+        </div>
+    );
+});
+
+// Generation history gallery (like Midjourney)
+const HistoryGallery = observer(() => {
+    const prog = useContext(ProgramContext);
+    const [items, setItems] = useState<Array<{ seed:number; img:string; accepted:boolean; score:number; details:Record<string, number>; model:string; time:number; req:any }>>([]);
+    const [busy, setBusy] = useState(false);
+
+    useEffect(() => {
+        const pull = () => {
+            const hist = (window as any).__MJ_HISTORY as typeof items | undefined;
+            if (Array.isArray(hist)) setItems([...hist]);
+        };
+        pull();
+        const onEvt = () => pull();
+        window.addEventListener('mj-history-updated', onEvt);
+        return () => window.removeEventListener('mj-history-updated', onEvt);
+    }, []);
+
+    const open = async (entry: any) => {
+        const req = entry?.req;
+        if (!req) return;
+        setBusy(true);
+        try {
+            if (!prog.instance || prog.instance.name !== req.model) {
+                const newModel = Program.load(req.model);
+                const ok = await newModel?.load();
+                if (!ok) return;
+            }
+            const out = await generateForSeed(req, entry.seed);
+            if (!out) return;
+            const model = prog.instance;
+            const [state, chars, FX, FY, FZ] = [out.state, out.chars, out.FX, out.FY, out.FZ];
+            model.renderer.setCharacters(chars);
+            model.renderer.update(FX, FY, FZ);
+            model.renderer.render(state);
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    return (
+        <div id="history-container">
+            <header>
+                <h4 style={{ margin: 0 }}>History</h4>
+                <small style={{ opacity: 0.7 }}>{items.length} items</small>
+            </header>
+            {items.length === 0 ? (
+                <div style={{ opacity: 0.6, paddingTop: 8 }}>No history yet. Generate something to see it here.</div>
+            ) : (
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginTop: 8 }}>
+                    {items.map((g, idx) => (
+                        <div key={`${g.model}-${g.seed}-${idx}`} style={{ border: '1px solid #ddd', borderRadius: 6, overflow: 'hidden', cursor: busy ? 'wait' : 'pointer' }}
+                             onClick={() => !busy && open(g)}>
+                            <img src={g.img} style={{ width: '100%', display: 'block' }} />
+                            <div style={{ padding: 6, fontSize: 12 }}>
+                                <div><strong>{g.model}</strong></div>
+                                <div>Seed: {g.seed}</div>
+                                <div>Accepted: {String(g.accepted)}</div>
+                            </div>
+                        </div>
+                    ))}
+                </div>
+            )}
         </div>
     );
 });
@@ -64,8 +291,7 @@ export const RightPanel = observer(() => {
         <div id="right-column">
             {model && (
                 <>
-                    <Palette />
-                    <StateTree />
+                    <Top4Gallery />
                 </>
             )}
         </div>

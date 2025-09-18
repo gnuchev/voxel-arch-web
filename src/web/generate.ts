@@ -10,6 +10,177 @@ function setDimOnModelElement(emodel: Element, L: number, W: number, H: number) 
   emodel.setAttribute("height", String(H));
 }
 
+// Utility: render one seed exactly once (no acceptance loop)
+export async function generateForSeed(
+  req: GenerationRequest,
+  seed: number
+): Promise<{meta: GenerationResponseMeta, state: Uint8Array, chars: string, FX: number, FY: number, FZ: number} | null> {
+  const r = normalizeRequest(req);
+  const modelPath = `models/${r.model}.xml`;
+  const loaded = await Loader.xml(modelPath);
+  if (!loaded) return null;
+  const modelDoc = loaded.elem;
+  setDimOnModelElement(modelDoc, r.length, r.width, r.height);
+  if (r.randomness.voteNoise !== undefined) setVoteNoiseOnWFC(modelDoc, r.randomness.voteNoise);
+  const ip = await Interpreter.load(modelDoc, r.length, r.width, r.height);
+  if (!ip) return null;
+  // Inference pre-seed for towers (same as parallel finalize path)
+  try {
+    const feats = (r.constraints as any)?.features as Array<any> | undefined;
+    if (feats && feats.some(f => f?.type === 'towers')) {
+      const tf = feats.find(f => f?.type === 'towers') || {};
+      const MX = r.length, MY = r.width, MZ = r.height;
+      const want = Math.max(1, (typeof tf.count === 'number' && tf.count > 0) ? tf.count : (typeof tf.countMin === 'number' ? Math.max(1, tf.countMin|0) : 2));
+      const rx = Math.max(2, Math.floor(Math.min(MX, MY) * 0.28));
+      const cx = (MX >>> 1), cy = (MY >>> 1);
+      ip.applyPreSeed = (grid) => {
+        const chars = grid.characters;
+        let sym = 'X';
+        for (let i = 0; i < chars.length; i++) {
+          const ch = chars.charAt(i);
+          if (ch !== '.' && ch !== 'W' && ch !== 'E' && ch !== 'o') { sym = ch; break; }
+        }
+        const idxFor = (c: string) => grid.values.get(c.charCodeAt(0)) ?? 1;
+        const solid = idxFor(sym);
+        for (let k = 0; k < want; k++) {
+          const ang = (Math.PI * 2 * k) / want;
+          const x = Math.max(1, Math.min(MX - 2, cx + Math.round(rx * Math.cos(ang))));
+          const y = Math.max(1, Math.min(MY - 2, cy + Math.round(rx * Math.sin(ang))));
+          for (let z = 0; z < MZ; z++) {
+            const i = x + y * MX + z * MX * MY;
+            grid.state[i] = solid;
+          }
+        }
+      };
+    }
+  } catch {}
+  const iter = ip.run(seed | 0, -1);
+  let it = iter.next();
+  while (!it.done) it = iter.next();
+  const [state, chars, FX, FY, FZ] = ip.state();
+  const ar = analyze(r.model, state, chars, FX, FY, FZ, r.constraints);
+  return { meta: { seed: seed | 0, accepted: ar.ok, details: ar.details }, state, chars, FX, FY, FZ };
+}
+
+// Utility: search for top-K seeds by acceptance score
+export async function searchTopSeeds(
+  req: GenerationRequest,
+  k: number,
+  onProgress?: (p: AcceptanceProgress) => void
+): Promise<Array<{ seed: number; score: number; accepted: boolean; details: Record<string, number> }>> {
+  const r = normalizeRequest(req);
+  const modelPath = `models/${r.model}.xml`;
+  const loaded = await Loader.xml(modelPath);
+  if (!loaded) return [];
+  const modelDoc = loaded.elem;
+  setDimOnModelElement(modelDoc, r.length, r.width, r.height);
+  if (r.randomness.voteNoise !== undefined) setVoteNoiseOnWFC(modelDoc, r.randomness.voteNoise);
+  const ip = await Interpreter.load(modelDoc, r.length, r.width, r.height);
+  if (!ip) return [];
+
+  // scoring function reused from generateFromPrompt
+  const scoreFor = (details: Record<string, number>) => {
+    let s = 0;
+    if (typeof r.constraints?.windowsFirstFloor === 'number') s += Math.abs((details.windowsFirstFloor ?? 0) - r.constraints.windowsFirstFloor);
+    if (typeof r.constraints?.stairs === 'number') s += Math.abs((details.stairs ?? 0) - r.constraints.stairs);
+    if (typeof r.constraints?.footprintMaxPct === 'number') {
+      const fp = details.footprintPct ?? 1000; if (fp > r.constraints.footprintMaxPct) s += (fp - r.constraints.footprintMaxPct);
+    }
+    if (typeof r.constraints?.slendernessMin === 'number') {
+      const sl = typeof details.slenderness === 'number' ? details.slenderness : 0; if (sl < r.constraints.slendernessMin) s += (r.constraints.slendernessMin - sl) * 10;
+    }
+    if (r.constraints?.atrium === true) { const atrOk = (details.atrium ?? 0) > 0; if (!atrOk) s += 20; }
+    const feats = (r.constraints as any)?.features as Array<any> | undefined;
+    if (feats && feats.length) {
+      for (const f of feats) {
+        if (!f || !f.type) continue;
+        switch (f.type) {
+          case 'towers': {
+            const got = details.tower_count ?? 0;
+            if (typeof f.count === 'number') s += Math.abs(got - f.count) * 5;
+            if (typeof f.countMin === 'number' && got < f.countMin) s += (f.countMin - got) * 5;
+            break;
+          }
+          case 'rooftopGarden': {
+            if (typeof f.minAreaPct === 'number') { const got = details.roof_E_area_pct ?? 0; if (got < f.minAreaPct) s += (f.minAreaPct - got); }
+            if (typeof f.connectivityMin === 'number') { const got = (details.roof_E_conn_pct ?? 0) / 100; if (got < f.connectivityMin) s += (f.connectivityMin - got) * 20; }
+            break;
+          }
+          case 'bridge': {
+            const got = details.bridge_count ?? 0; if (got <= 0) s += 20; else if (typeof f.minSpan === 'number') {
+              const span = details.bridge_max_span ?? 0; if (span < f.minSpan) s += (f.minSpan - span) * 5;
+            }
+            break;
+          }
+          case 'atrium': {
+            const present = (details.atrium ?? 0) > 0; if (!present) s += 20; else if (typeof f.minSlices === 'number') {
+              const slices = details.atriumSlices ?? 0; if (slices < f.minSlices) s += (f.minSlices - slices) * 5;
+            }
+            break;
+          }
+        }
+      }
+    }
+    return s;
+  };
+
+  // Pre-seed for towers
+  try {
+    const feats = (r.constraints as any)?.features as Array<any> | undefined;
+    if (feats && feats.some(f => f?.type === 'towers')) {
+      const tf = feats.find(f => f?.type === 'towers') || {};
+      const MX = r.length, MY = r.width, MZ = r.height;
+      const want = Math.max(1, (typeof tf.count === 'number' && tf.count > 0) ? tf.count : (typeof tf.countMin === 'number' ? Math.max(1, tf.countMin|0) : 2));
+      const rx = Math.max(2, Math.floor(Math.min(MX, MY) * 0.28));
+      const cx = (MX >>> 1), cy = (MY >>> 1);
+      ip.applyPreSeed = (grid) => {
+        const chars = grid.characters;
+        let sym = 'X';
+        for (let i = 0; i < chars.length; i++) {
+          const ch = chars.charAt(i);
+          if (ch !== '.' && ch !== 'W' && ch !== 'E' && ch !== 'o') { sym = ch; break; }
+        }
+        const idxFor = (c: string) => grid.values.get(c.charCodeAt(0)) ?? 1;
+        const solid = idxFor(sym);
+        for (let k = 0; k < want; k++) {
+          const ang = (Math.PI * 2 * k) / want;
+          const x = Math.max(1, Math.min(MX - 2, cx + Math.round(rx * Math.cos(ang))));
+          const y = Math.max(1, Math.min(MY - 2, cy + Math.round(rx * Math.sin(ang))));
+          for (let z = 0; z < MZ; z++) {
+            const i = x + y * MX + z * MX * MY;
+            grid.state[i] = solid;
+          }
+        }
+      };
+    }
+  } catch {}
+
+  const random32 = () => {
+    if (typeof crypto !== 'undefined' && (crypto as any).getRandomValues) {
+      const u = new Uint32Array(1); (crypto as any).getRandomValues(u); return u[0] | 0;
+    }
+    return ((Date.now() ^ (Math.random() * 0x7fffffff)) | 0);
+  };
+
+  const baseSeed = (r.randomness.seed !== undefined) ? (r.randomness.seed | 0) : random32();
+  const maxTries = r.randomness.maxTries ?? 20;
+  const out: Array<{ seed: number; score: number; accepted: boolean; details: Record<string, number> }> = [];
+
+  for (let ktry = 0; ktry < maxTries; ktry++) {
+    const seed = (baseSeed + ktry) | 0;
+    const iter = ip.run(seed, -1);
+    let it = iter.next(); while (!it.done) it = iter.next();
+    const [state, chars, FX, FY, FZ] = ip.state();
+    const ar = analyze(r.model, state, chars, FX, FY, FZ, r.constraints);
+    const score = scoreFor(ar.details);
+    out.push({ seed, score, accepted: ar.ok, details: ar.details });
+    onProgress?.({ tryIndex: ktry + 1, maxTries, seed, details: ar.details, accepted: ar.ok });
+  }
+
+  out.sort((a, b) => a.score - b.score);
+  return out.slice(0, Math.max(1, k));
+}
+
 async function generateFromPromptParallel(
   r: Required<GenerationRequest>,
   baseSeed: number,
@@ -77,6 +248,39 @@ async function generateFromPromptParallel(
   if (r.randomness.voteNoise !== undefined) setVoteNoiseOnWFC(modelDoc, r.randomness.voteNoise as number);
   const ip = await Interpreter.load(modelDoc, r.length, r.width, r.height);
   if (!ip) return null;
+
+  // Inference pre-pass: stamp slender vertical seeds for requested towers
+  try {
+    const feats = (r.constraints as any)?.features as Array<any> | undefined;
+    if (feats && feats.some(f => f?.type === 'towers')) {
+      const tf = feats.find(f => f?.type === 'towers') || {};
+      const MX = r.length, MY = r.width, MZ = r.height;
+      const want = Math.max(1, (typeof tf.count === 'number' && tf.count > 0) ? tf.count : (typeof tf.countMin === 'number' ? Math.max(1, tf.countMin|0) : 2));
+      const rx = Math.max(2, Math.floor(Math.min(MX, MY) * 0.28));
+      const cx = (MX >>> 1), cy = (MY >>> 1);
+      ip.applyPreSeed = (grid) => {
+        const chars = grid.characters;
+        // Pick a solidish symbol: first char not in ['.', 'W', 'E', 'o']
+        let sym = 'X';
+        for (let i = 0; i < chars.length; i++) {
+          const ch = chars.charAt(i);
+          if (ch !== '.' && ch !== 'W' && ch !== 'E' && ch !== 'o') { sym = ch; break; }
+        }
+        const idxFor = (c: string) => grid.values.get(c.charCodeAt(0)) ?? 1;
+        const solid = idxFor(sym);
+        // Place towers on a ring
+        for (let k = 0; k < want; k++) {
+          const ang = (Math.PI * 2 * k) / want;
+          const x = Math.max(1, Math.min(MX - 2, cx + Math.round(rx * Math.cos(ang))));
+          const y = Math.max(1, Math.min(MY - 2, cy + Math.round(rx * Math.sin(ang))));
+          for (let z = 0; z < MZ; z++) {
+            const i = x + y * MX + z * MX * MY;
+            grid.state[i] = solid;
+          }
+        }
+      };
+    }
+  } catch (e) { console.warn('pre-seed (parallel final) failed', e); }
 
   const iter = ip.run(seedToUse, -1);
   let result = iter.next();
