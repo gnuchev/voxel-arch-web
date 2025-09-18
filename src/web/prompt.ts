@@ -1,9 +1,16 @@
+export type FeatureSpec =
+  | { type: "atrium"; minSlices?: number; minAreaPct?: number; position?: "center" | "offset" }
+  | { type: "rooftopGarden"; minAreaPct?: number; connectivityMin?: number }
+  | { type: "towers"; count?: number; countMin?: number; minHeight?: number; slendernessMin?: number }
+  | { type: "bridge"; between?: "towers" | "masses"; minSpan?: number; z?: number | "auto" };
+
 export interface GenerationConstraints {
   windowsFirstFloor?: number;
   stairs?: number;
   footprintMaxPct?: number; // max ground footprint occupancy in percent (0..100)
   slendernessMin?: number;  // min slenderness ratio: height / ((length+width)/2)
-  atrium?: boolean;         // require an internal vertical void (atrium)
+  atrium?: boolean;         // legacy: require an internal vertical void (atrium)
+  features?: FeatureSpec[]; // flexible feature requests
 }
 
 export interface GenerationRandomness {

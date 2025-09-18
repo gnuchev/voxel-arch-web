@@ -281,6 +281,73 @@ export function analyze(modelName: string, state: Uint8Array, chars: string, FX:
     if (!atr.present) res.ok = false;
   }
 
+  // Feature specs (optional, flexible)
+  const features = constraints?.features as Array<any> | undefined;
+  if (features && features.length) {
+    // Precompute solids 3D labels once if any feature might need them
+    let compId: Int32Array | null = null;
+    let comps: Array<{minX:number;minY:number;minZ:number;maxX:number;maxY:number;maxZ:number;dx:number;dy:number;dz:number;voxels:number}> = [];
+    let towerIdSet: Set<number> | null = null;
+
+    const ensureComps = () => {
+      if (compId) return;
+      const out = labelSolidComponents3D(state, chars, FX, FY, FZ);
+      compId = out.compId;
+      comps = out.comps;
+    };
+
+    const ensureTowers = (minHeight?: number, slenderMin?: number) => {
+      ensureComps();
+      towerIdSet = detectTowersFromComps(comps, minHeight, slenderMin);
+      res.details.tower_count = towerIdSet.size;
+    };
+
+    for (const f of features) {
+      if (!f || typeof f.type !== 'string') continue;
+      switch (f.type) {
+        case 'atrium': {
+          const needSlices = typeof f.minSlices === 'number' ? f.minSlices : undefined;
+          if (needSlices !== undefined && atr.slices < needSlices) res.ok = false;
+          if (!atr.present) res.ok = false;
+          break;
+        }
+        case 'rooftopGarden': {
+          const roof = detectRooftopGarden(state, chars, FX, FY, FZ);
+          res.details.roof_E_area_pct = Math.round(roof.areaPct);
+          res.details.roof_E_conn_pct = Math.round(roof.connPct * 100);
+          if (typeof f.minAreaPct === 'number' && roof.areaPct + 1e-6 < f.minAreaPct) res.ok = false;
+          if (typeof f.connectivityMin === 'number' && roof.connPct + 1e-6 < f.connectivityMin) res.ok = false;
+          break;
+        }
+        case 'towers': {
+          ensureTowers(f.minHeight, f.slendernessMin);
+          if (typeof f.count === 'number') {
+            if ((res.details.tower_count || 0) !== f.count) res.ok = false;
+          }
+          if (typeof f.countMin === 'number') {
+            if ((res.details.tower_count || 0) < f.countMin) res.ok = false;
+          }
+          break;
+        }
+        case 'bridge': {
+          ensureComps();
+          if (f.between === 'towers') {
+            ensureTowers();
+          }
+          const towerSet = (f.between === 'towers') ? (towerIdSet || new Set<number>()) : null;
+          const br = detectBridge(state, chars, FX, FY, FZ, compId!, towerSet, f);
+          res.details.bridge_count = br.count;
+          res.details.bridge_max_span = br.maxSpan;
+          if (br.count <= 0) res.ok = false;
+          if (typeof f.minSpan === 'number' && br.maxSpan + 1e-6 < f.minSpan) res.ok = false;
+          break;
+        }
+        default:
+          break;
+      }
+    }
+  }
+
   return res;
 }
 
