@@ -12,6 +12,8 @@ const FALSE = (_) => false;
 export class TileNode extends WFCNode {
     protected static state_rng = alea("", { entropy: true });
 
+    private voteNoise: number = 0.1;
+
     private tiledata: Uint8Array[];
 
     private S: number;
@@ -31,6 +33,7 @@ export class TileNode extends WFCNode {
         const tilesname = elem.getAttribute("tiles") || this.name;
         this.overlap = parseInt(elem.getAttribute("overlap")) || 0;
         this.overlapz = parseInt(elem.getAttribute("overlapz")) || 0;
+        this.voteNoise = parseFloat(elem.getAttribute("voteNoise")) || 0.1;
 
         const filepath = `resources/tilesets/${this.name}.xml`;
         const root = (await Loader.xml(filepath)).elem;
@@ -451,7 +454,8 @@ export class TileNode extends WFCNode {
             votes,
         } = this;
 
-        const rng = TileNode.state_rng;
+        // Use interpreter RNG to ensure determinism per run/seed
+        const rng = this.ip?.rng ?? TileNode.state_rng;
 
         for (let z = 0; z < grid.MZ; z++)
             for (let y = 0; y < grid.MY; y++)
@@ -480,7 +484,7 @@ export class TileNode extends WFCNode {
                                 let max = -1.0;
                                 let argmax = 0xff;
                                 for (let c = 0; c < v.length; c++) {
-                                    const vote = v[c] + 0.1 * rng.double();
+                                    const vote = v[c] + this.voteNoise * rng.double();
                                     if (vote > max) {
                                         argmax = c;
                                         max = vote;

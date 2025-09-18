@@ -13,6 +13,7 @@ export class OverlapNode extends WFCNode {
 
     private patterns: Array2D<Uint8Array>;
     private votes: Array2D<Uint32Array>;
+    private voteNoise: number = 0.1;
 
     public override async load(
         elem: Element,
@@ -25,6 +26,7 @@ export class OverlapNode extends WFCNode {
         }
 
         const N = (this.N = parseInt(elem.getAttribute("n")) || 3);
+        this.voteNoise = parseFloat(elem.getAttribute("voteNoise")) || 0.1;
 
         const symmetryString = elem.getAttribute("symmetry");
         const symmetry = SymmetryHelper.getSymmetry(
@@ -211,7 +213,8 @@ export class OverlapNode extends WFCNode {
         const { newgrid, wave, patterns, P, N, votes } = this;
         const { MX, MY } = newgrid;
 
-        const rng = OverlapNode.state_rng;
+        // Use interpreter RNG to ensure determinism per run/seed
+        const rng = this.ip?.rng ?? OverlapNode.state_rng;
 
         const buf = votes.arr;
         const rows = votes.ROWS;
@@ -245,7 +248,7 @@ export class OverlapNode extends WFCNode {
             const offset = i * cols;
 
             for (let c = 0; c < cols; c++) {
-                const value = buf[offset + c] + 0.1 * rng.double();
+                const value = buf[offset + c] + this.voteNoise * rng.double();
                 if (value > max) {
                     argmax = c;
                     max = value;

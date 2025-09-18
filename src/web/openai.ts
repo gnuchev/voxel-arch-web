@@ -1,0 +1,105 @@
+import { GenerationRequest } from "./prompt";
+
+const defaultBase = "https://api.openai.com/v1";
+
+export function getOpenAIConfig() {
+  const envKey = process.env.MJ_OPENAI_API_KEY || "";
+  const envBase = (process.env.MJ_OPENAI_API_BASE || defaultBase).replace(/\/$/, "");
+  const envModel = process.env.MJ_OPENAI_MODEL || "gpt-4o-mini";
+
+  const key = (localStorage.getItem("mj_api_key") || envKey).trim();
+  const base = (localStorage.getItem("mj_api_base") || envBase).replace(/\/$/, "");
+  const model = (localStorage.getItem("mj_api_model") || envModel).trim();
+  return { key, base, model };
+}
+
+export function setOpenAIConfig(partial: { key?: string; base?: string; model?: string }) {
+  if (partial.key !== undefined) localStorage.setItem("mj_api_key", partial.key);
+  if (partial.base !== undefined) localStorage.setItem("mj_api_base", partial.base);
+  if (partial.model !== undefined) localStorage.setItem("mj_api_model", partial.model);
+}
+
+export async function promptToGenerationRequest(prompt: string): Promise<GenerationRequest | null> {
+  const { key, base, model } = getOpenAIConfig();
+  if (!key) {
+    console.warn("OpenAI API key is empty. Returning null.");
+    return null;
+  }
+
+  const system = `You convert natural language requests into a strict JSON for a procedural generation engine based on MarkovJunior.
+Return ONLY JSON (no markdown, no commentary). Use this TypeScript interface exactly:
+interface GenerationRequest {
+  model: string;                 // e.g. "ModernHouse", "SeaVilla", "Escher"
+  length?: number;               // X dimension
+  width?: number;                // Y dimension
+  height?: number;               // Z (stories)
+  constraints?: {
+    windowsFirstFloor?: number;  // ModernHouse: exact number of first-floor window panels
+    stairs?: number;             // SeaVilla: exact number of stair columns
+  };
+  randomness?: {
+    seed?: number;
+    voteNoise?: number;          // e.g. 0..0.2
+    maxTries?: number;           // number of acceptance attempts
+  };
+}
+
+Rules:
+- If the user mentions counts, ALWAYS include an appropriate constraints field (e.g., "5 stairs" => { constraints: { stairs: 5 } }).
+- If the user OMITS size (length/width/height), CHOOSE dimensions that likely satisfy the constraints for the chosen model.
+- Choose a model from [ModernHouse, SeaVilla, Escher] unless the user specifies another existing one.
+- Only include fields that are relevant. If you choose size, include the numbers you chose.
+
+Dimension heuristics (when not provided by user):
+- SeaVilla with stairs = S:
+  - length = max(12, 2*S + 8)
+  - width  = max(8,  S + 6)
+  - height = 4
+  Example: S=5 ->  length 18, width 11, height 4
+- ModernHouse with windowsFirstFloor = W:
+  - length = max(9,  Math.ceil(1.5*W) + 4)
+  - width  = max(9,  Math.ceil(1.5*W) + 4)
+  - height = 4
+- Escher typically 2D: provide length,width and omit height or set height=1.
+
+Examples (return as JSON object only):
+// "Modern house 9x9x4 with 5 first-floor windows"
+{ "model": "ModernHouse", "length": 9, "width": 9, "height": 4, "constraints": { "windowsFirstFloor": 5 } }
+
+// "Sea villa 10x6x4 with 5 stairs"
+{ "model": "SeaVilla", "length": 10, "width": 6, "height": 4, "constraints": { "stairs": 5 } }`;
+
+  const body = {
+    model,
+    messages: [
+      { role: "system", content: system },
+      { role: "user", content: prompt }
+    ],
+    response_format: { type: "json_object" }
+  } as any;
+
+  const res = await fetch(`${base}/chat/completions`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${key}`,
+    },
+    body: JSON.stringify(body),
+  });
+
+  if (!res.ok) {
+    const t = await res.text();
+    console.error("OpenAI error:", res.status, t);
+    return null;
+  }
+  const data = await res.json();
+  const content = data?.choices?.[0]?.message?.content;
+  if (!content) return null;
+  try {
+    const obj = JSON.parse(content);
+    return obj as GenerationRequest;
+  } catch (e) {
+    console.error("Failed to parse JSON from OpenAI", e, content);
+    return null;
+  }
+}

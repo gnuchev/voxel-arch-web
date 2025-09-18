@@ -1,5 +1,6 @@
 const HtmlWebpackPlugin = require("html-webpack-plugin");
 const CopyPlugin = require("copy-webpack-plugin");
+const webpack = require("webpack");
 const path = require("path");
 
 module.exports = (_, argv) => ({
@@ -78,6 +79,11 @@ module.exports = (_, argv) => ({
         new HtmlWebpackPlugin({
             template: path.resolve(__dirname, "src", "web", "index.html"),
             filename: "index.html",
+        }),
+        new webpack.DefinePlugin({
+            "process.env.MJ_OPENAI_API_KEY": JSON.stringify(process.env.MJ_OPENAI_API_KEY || ""),
+            "process.env.MJ_OPENAI_API_BASE": JSON.stringify(process.env.MJ_OPENAI_API_BASE || "https://api.openai.com/v1"),
+            "process.env.MJ_OPENAI_MODEL": JSON.stringify(process.env.MJ_OPENAI_MODEL || "gpt-4o-mini"),
         }),
         new CopyPlugin({
             patterns: [
