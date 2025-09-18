@@ -38,7 +38,13 @@ interface GenerationRequest {
     stairs?: number;             // SeaVilla: exact number of stair columns
     footprintMaxPct?: number;    // Max ground-plan footprint in percent (0..100). Smaller => tinier footprint.
     slendernessMin?: number;     // Min slenderness: height / ((length+width)/2). Larger => more slender/tall relative to base.
-    atrium?: boolean;            // Require an internal vertical void spanning multiple slices.
+    atrium?: boolean;            // Legacy simple flag for atrium
+    features?: Array<
+      | { type: "atrium"; minSlices?: number; minAreaPct?: number; position?: "center" | "offset" }
+      | { type: "rooftopGarden"; minAreaPct?: number; connectivityMin?: number }
+      | { type: "towers"; count?: number; countMin?: number; minHeight?: number; slendernessMin?: number }
+      | { type: "bridge"; between?: "towers" | "masses"; minSpan?: number; z?: number | "auto" }
+    >;
   };
   randomness?: {
     seed?: number;
@@ -49,12 +55,15 @@ interface GenerationRequest {
 
 Rules:
 - If the user mentions counts, ALWAYS include an appropriate constraints field (e.g., "5 stairs" => { constraints: { stairs: 5 } }).
-- If the user asks for qualitative adjectives, translate them into sizes/constraints:
+- If the user asks for qualitative adjectives, translate them into sizes/constraints/features:
   - tiny/small/compact => prefer smaller length/width and set constraints.footprintMaxPct in [15..35] depending on model scale.
   - tall/vertical/high => increase height (stories). If explicit floors are given (e.g., 10 floors), set height accordingly; otherwise pick a tall but reasonable value for the model.
   - slender/slim/narrow => include constraints.slendernessMin (e.g., 0.9..1.4 depending on how strong the request is) and keep plan small.
   - wide/sprawling/large => choose larger length/width and omit footprintMaxPct.
-  - atrium/void/courtyard => include constraints.atrium = true.
+  - atrium/void/courtyard => include a feature: { type: "atrium", minSlices: 3 } (and optionally position: "center").
+  - rooftop garden/green roof => include a feature: { type: "rooftopGarden", minAreaPct: 10, connectivityMin: 0.6 }.
+  - one/two/3 towers or "many towers" => include a feature: { type: "towers", count: N } or { countMin: N } if phrased as "many".
+  - bridge (between towers/masses) => include a feature: { type: "bridge", between: "towers" | "masses", minSpan: 4, z: "auto" }.
 - If the user OMITS size (length/width/height), CHOOSE dimensions that satisfy counts and adjective-derived constraints.
 - Choose a model from [ModernHouse, SeaVilla, Escher] unless the user specifies another existing one.
 - Only include fields that are relevant. If you choose size, include the numbers you chose.
@@ -83,7 +92,16 @@ Examples (return as JSON object only):
 { "model": "SeaVilla", "length": 10, "width": 6, "height": 4, "constraints": { "stairs": 5 } }
 
 // "a tall tiny villa with 10 floors"
-{ "model": "SeaVilla", "height": 10, "constraints": { "footprintMaxPct": 25, "slendernessMin": 1.0 } }`;
+{ "model": "SeaVilla", "height": 10, "constraints": { "footprintMaxPct": 25, "slendernessMin": 1.0 } }
+
+// "many towers and a bridge between them, plus a rooftop garden"
+{ "model": "SeaVilla", "constraints": {
+  "features": [
+    { "type": "towers", "countMin": 3, "minHeight": 8, "slendernessMin": 1.1 },
+    { "type": "bridge", "between": "towers", "minSpan": 4, "z": "auto" },
+    { "type": "rooftopGarden", "minAreaPct": 10, "connectivityMin": 0.6 }
+  ]
+} }`;
 
   const body = {
     model,

@@ -167,6 +167,50 @@ export async function generateFromPrompt(
       const atrOk = (details.atrium ?? 0) > 0;
       if (!atrOk) s += 20; // strong penalty if missing
     }
+    // Features[] soft penalties
+    const feats = (r.constraints as any)?.features as Array<any> | undefined;
+    if (feats && feats.length) {
+      for (const f of feats) {
+        if (!f || !f.type) continue;
+        switch (f.type) {
+          case 'towers': {
+            const got = details.tower_count ?? 0;
+            if (typeof f.count === 'number') s += Math.abs(got - f.count) * 5;
+            if (typeof f.countMin === 'number' && got < f.countMin) s += (f.countMin - got) * 5;
+            break;
+          }
+          case 'rooftopGarden': {
+            if (typeof f.minAreaPct === 'number') {
+              const got = details.roof_E_area_pct ?? 0;
+              if (got < f.minAreaPct) s += (f.minAreaPct - got);
+            }
+            if (typeof f.connectivityMin === 'number') {
+              const got = (details.roof_E_conn_pct ?? 0) / 100;
+              if (got < f.connectivityMin) s += (f.connectivityMin - got) * 20;
+            }
+            break;
+          }
+          case 'bridge': {
+            const got = details.bridge_count ?? 0;
+            if (got <= 0) s += 20; else if (typeof f.minSpan === 'number') {
+              const span = details.bridge_max_span ?? 0;
+              if (span < f.minSpan) s += (f.minSpan - span) * 5;
+            }
+            break;
+          }
+          case 'atrium': {
+            const present = (details.atrium ?? 0) > 0;
+            if (!present) s += 20; else if (typeof f.minSlices === 'number') {
+              const slices = details.atriumSlices ?? 0;
+              if (slices < f.minSlices) s += (f.minSlices - slices) * 5;
+            }
+            break;
+          }
+          default:
+            break;
+        }
+      }
+    }
     return s;
   };
 

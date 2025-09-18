@@ -40,6 +40,24 @@ function count2DComponents(state: Uint8Array, chars: string, FX: number, FY: num
   return cc;
 }
 
+// Compute per-XY topmost solid height and simple stats
+function computeRoofStats(state: Uint8Array, chars: string, FX: number, FY: number, FZ: number): { mean: number; p90: number } {
+  const heights: number[] = [];
+  for (let y=0; y<FY; y++) for (let x=0; x<FX; x++) {
+    let h = 0;
+    for (let z=FZ-1; z>=0; z--) {
+      const ch = chars.charAt(state[idx(x,y,z,FX,FY)]);
+      if (isSolidishChar(ch)) { h = z+1; break; }
+    }
+    heights.push(h);
+  }
+  const mean = heights.reduce((a,b)=>a+b,0) / heights.length;
+  const sorted = heights.slice().sort((a,b)=>a-b);
+  const qIndex = Math.floor(0.9 * (sorted.length-1));
+  const p90 = sorted[Math.max(0, Math.min(sorted.length-1, qIndex))] || 0;
+  return { mean, p90 };
+}
+
 function largestConnectedOnChar2D(state: Uint8Array, chars: string, FX: number, FY: number, z: number, target: string): [number, number] {
   const seen = new Uint8Array(FX * FY);
   const get = (x: number, y: number) => chars.charAt(state[idx(x, y, z, FX, FY)]) === target;
@@ -131,6 +149,145 @@ export function detectAtrium(state: Uint8Array, chars: string, FX: number, FY: n
   return { present: slices >= Math.min(3, Math.max(1, Math.floor(FZ/3))), slices };
 }
 
+// Label 3D connected components of "solidish" cells (6-neighborhood)
+function labelSolidComponents3D(
+  state: Uint8Array,
+  chars: string,
+  FX: number,
+  FY: number,
+  FZ: number
+): { compId: Int32Array; comps: Array<{ id:number; minX:number;minY:number;minZ:number;maxX:number;maxY:number;maxZ:number; dx:number; dy:number; dz:number; voxels:number }> } {
+  const N = FX * FY * FZ;
+  const compId = new Int32Array(N);
+  const comps: Array<{ id:number; minX:number;minY:number;minZ:number;maxX:number;maxY:number;maxZ:number; dx:number; dy:number; dz:number; voxels:number }> = [];
+  let cur = 0;
+
+  const getCh = (x:number,y:number,z:number) => chars.charAt(state[idx(x,y,z,FX,FY)]);
+  const inb = (x:number,y:number,z:number) => x>=0 && y>=0 && z>=0 && x<FX && y<FY && z<FZ;
+
+  for (let z=0; z<FZ; z++) for (let y=0; y<FY; y++) for (let x=0; x<FX; x++) {
+    const p = idx(x,y,z,FX,FY);
+    if (compId[p]) continue;
+    const ch = getCh(x,y,z);
+    if (!isSolidishChar(ch)) continue;
+    cur++;
+    let minX=x, minY=y, minZ=z, maxX=x, maxY=y, maxZ=z, vox=0;
+    const q = [p];
+    compId[p] = cur;
+    while (q.length) {
+      const curp = q.pop()!;
+      const cx = curp % FX;
+      const cy = ((curp / FX) | 0) % FY;
+      const cz = (curp / (FX*FY)) | 0;
+      vox++;
+      if (cx<minX) minX=cx; if (cy<minY) minY=cy; if (cz<minZ) minZ=cz;
+      if (cx>maxX) maxX=cx; if (cy>maxY) maxY=cy; if (cz>maxZ) maxZ=cz;
+      const pushIf = (nx:number,ny:number,nz:number) => {
+        if (!inb(nx,ny,nz)) return;
+        const pi = idx(nx,ny,nz,FX,FY);
+        if (compId[pi]) return;
+        if (!isSolidishChar(getCh(nx,ny,nz))) return;
+        compId[pi] = cur;
+        q.push(pi);
+      };
+      pushIf(cx+1,cy,cz); pushIf(cx-1,cy,cz); pushIf(cx,cy+1,cz); pushIf(cx,cy-1,cz); pushIf(cx,cy,cz+1); pushIf(cx,cy,cz-1);
+    }
+    const dx = maxX - minX + 1;
+    const dy = maxY - minY + 1;
+    const dz = maxZ - minZ + 1;
+    comps.push({ id: cur, minX, minY, minZ, maxX, maxY, maxZ, dx, dy, dz, voxels: vox });
+  }
+
+  return { compId, comps };
+}
+
+function detectTowersFromComps(
+  comps: Array<{ id:number; dx:number; dy:number; dz:number }>,
+  FZ: number,
+  minHeight?: number,
+  slenderMin?: number
+): Set<number> {
+  const out = new Set<number>();
+  const H = minHeight ?? Math.max(4, Math.floor(FZ * 0.4));
+  const S = slenderMin ?? 1.0;
+  for (const c of comps) {
+    const height = c.dz;
+    const plan = (c.dx + c.dy) / 2;
+    const sl = plan > 0 ? height / plan : 0;
+    if (height >= H && sl >= S) out.add(c.id);
+  }
+  return out;
+}
+
+function detectRooftopGarden(
+  state: Uint8Array,
+  chars: string,
+  FX: number,
+  FY: number,
+  FZ: number
+): { areaPct: number; connPct: number } {
+  const z = FZ - 1;
+  const [largest, totalE] = largestConnectedOnChar2D(state, chars, FX, FY, z, 'E');
+  const areaPct = (totalE / (FX * FY)) * 100;
+  const connPct = totalE > 0 ? (largest / totalE) : 0;
+  return { areaPct, connPct };
+}
+
+function detectBridge(
+  state: Uint8Array,
+  chars: string,
+  FX: number,
+  FY: number,
+  FZ: number,
+  compId: Int32Array,
+  towerSet: Set<number> | null,
+  f: any
+): { count: number; maxSpan: number } {
+  const inb = (x:number,y:number) => x>=0 && y>=0 && x<FX && y<FY;
+  const isE = (x:number,y:number,z:number) => chars.charAt(state[idx(x,y,z,FX,FY)]) === 'E';
+  const neighborSolids = (x:number,y:number,z:number): Set<number> => {
+    const s = new Set<number>();
+    const pushIf = (nx:number,ny:number) => {
+      if (!inb(nx,ny)) return; const pi = idx(nx,ny,z,FX,FY); const id = compId[pi]; if (!id) return; if (towerSet && !towerSet.has(id)) return; s.add(id);
+    };
+    pushIf(x+1,y); pushIf(x-1,y); pushIf(x,y+1); pushIf(x,y-1);
+    return s;
+  };
+
+  const zs: number[] = [];
+  if (typeof f?.z === 'number') zs.push(Math.max(0, Math.min(FZ-1, f.z)));
+  else { for (let z=0; z<FZ; z++) zs.push(z); }
+
+  let total = 0; let maxSpan = 0;
+  for (const z of zs) {
+    // BFS E-components on this z
+    const seen = new Uint8Array(FX*FY);
+    for (let y=0; y<FY; y++) for (let x=0; x<FX; x++) {
+      const p = x + y*FX;
+      if (seen[p]) continue;
+      if (!isE(x,y,z)) { seen[p] = 1; continue; }
+      let minX=x, minY=y, maxX=x, maxY=y;
+      const adj = new Set<number>();
+      const q:number[] = [p]; seen[p]=1;
+      while (q.length) {
+        const cur = q.pop()!; const cx = cur % FX; const cy = (cur/FX)|0;
+        if (cx<minX) minX=cx; if (cy<minY) minY=cy; if (cx>maxX) maxX=cx; if (cy>maxY) maxY=cy;
+        // accumulate neighbor solids
+        for (const id of neighborSolids(cx,cy,z)) adj.add(id);
+        const pushIf=(nx:number,ny:number)=>{ if (!inb(nx,ny)) return; const pi = nx+ny*FX; if (seen[pi]) return; seen[pi]=1; if (isE(nx,ny,z)) q.push(pi); };
+        pushIf(cx+1,cy); pushIf(cx-1,cy); pushIf(cx,cy+1); pushIf(cx,cy-1);
+      }
+      if (adj.size >= 2) {
+        total++;
+        const dx = maxX - minX + 1; const dy = maxY - minY + 1;
+        const span = Math.sqrt((dx-1)*(dx-1) + (dy-1)*(dy-1));
+        if (span > maxSpan) maxSpan = span;
+      }
+    }
+  }
+  return { count: total, maxSpan };
+}
+
 export function analyzeSeaVillaQuality(state: Uint8Array, chars: string, FX: number, FY: number, FZ: number): AnalyzerResult {
   const total = FX * FY * FZ;
   let solidish = 0;
@@ -151,6 +308,7 @@ export function analyzeSeaVillaQuality(state: Uint8Array, chars: string, FX: num
 
   // Deck connectivity by 'E' per floor
   const minDeckThresh = Math.max(8, Math.floor((FX * FY) * 0.02));
+  const usableFloors: number[] = [];
   for (let z = 0; z < FZ; z++) {
     let ecount = 0;
     for (let y = 0; y < FY; y++) for (let x = 0; x < FX; x++) {
@@ -159,11 +317,60 @@ export function analyzeSeaVillaQuality(state: Uint8Array, chars: string, FX: num
     }
     deckCountsByZ.push(ecount);
     if (ecount >= minDeckThresh) {
+      usableFloors.push(z);
       const [largest, totalE] = largestConnectedOnChar2D(state, chars, FX, FY, z, 'E');
       const ratio = totalE > 0 ? largest / totalE : 1;
       minDeckConnRatio = Math.min(minDeckConnRatio, ratio);
       deckFloors++;
     }
+  }
+
+  // Ensure "all floors connected with stairs":
+  // For each consecutive usable floor pair (z, z+1), require at least one XY column where
+  // 'o' exists at both z and z+1 and each is adjacent to 'E' on its slice.
+  const isEAdj = (x:number,y:number,z:number) => {
+    const isE = (xx:number,yy:number) => xx>=0 && yy>=0 && xx<FX && yy<FY && chars.charAt(state[idx(xx,yy,z,FX,FY)]) === 'E';
+    return isE(x,y) || isE(x+1,y) || isE(x-1,y) || isE(x,y+1) || isE(x,y-1);
+  };
+  const hasStairLink = (z:number) => {
+    if (z < 0 || z+1 >= FZ) return false;
+    for (let y=0; y<FY; y++) for (let x=0; x<FX; x++) {
+      const o1 = chars.charAt(state[idx(x,y,z,FX,FY)]) === 'o';
+      if (!o1) continue;
+      const o2 = chars.charAt(state[idx(x,y,z+1,FX,FY)]) === 'o';
+      if (!o2) continue;
+      if (isEAdj(x,y,z) && isEAdj(x,y,z+1)) return true;
+    }
+    return false;
+  };
+  let floorEdges = 0;
+  let floorsReachable = usableFloors.length ? 1 : 0;
+  if (usableFloors.length >= 2) {
+    // Treat adjacency along consecutive z only; BFS across z using links
+    const usableSet = new Set(usableFloors);
+    const visited = new Set<number>();
+    const q:number[] = [];
+    const start = usableFloors[0];
+    visited.add(start); q.push(start);
+    // Precompute links between consecutive usable floors
+    const links = new Map<number, boolean>();
+    for (let i=0; i<usableFloors.length-1; i++) {
+      const z = usableFloors[i];
+      const z2 = usableFloors[i+1];
+      if (z2 === z+1) {
+        const ok = hasStairLink(z);
+        if (ok) floorEdges++;
+        links.set(z, ok);
+      }
+    }
+    while (q.length) {
+      const z = q.shift()!;
+      const forward = z+1;
+      const back = z-1;
+      if (usableSet.has(forward) && links.get(z)) { if (!visited.has(forward)) { visited.add(forward); q.push(forward); } }
+      if (usableSet.has(back) && links.get(back)) { if (!visited.has(back)) { visited.add(back); q.push(back); } }
+    }
+    floorsReachable = visited.size;
   }
 
   // Stairs adjacency: each 'o' column should be adjacent to some 'E' in any z on same XY or 4-neighbors
@@ -186,13 +393,17 @@ export function analyzeSeaVillaQuality(state: Uint8Array, chars: string, FX: num
   const okOccupancy = occupancy >= 0.08 && occupancy <= 0.7;
   const okDeck = deckFloors >= 1 && minDeckConnRatio >= 0.6;
   const okStairsAdj = stairAdjRatio >= 0.8; // allow a few failures
+  const okFloorConn = usableFloors.length <= 1 ? true : (floorsReachable === usableFloors.length);
 
-  const ok = okOccupancy && okDeck && okStairsAdj;
+  const ok = okOccupancy && okDeck && okStairsAdj && okFloorConn;
   const details: Record<string, number> = {
     sv_occupancy_pct: Math.round(occupancy * 100),
     sv_deck_floors: deckFloors,
     sv_deck_conn_min_pct: Math.round(minDeckConnRatio * 100),
     sv_stair_adj_pct: Math.round(stairAdjRatio * 100),
+    sv_floor_usable_count: usableFloors.length,
+    sv_floor_edges: floorEdges,
+    sv_floors_connected_pct: usableFloors.length ? Math.round((floorsReachable/usableFloors.length)*100) : 100,
   };
   // Also expose E counts per z for debugging
   deckCountsByZ.forEach((v, zi) => { details[`sv_E_z${zi}`] = v; });
@@ -286,8 +497,11 @@ export function analyze(modelName: string, state: Uint8Array, chars: string, FX:
   if (features && features.length) {
     // Precompute solids 3D labels once if any feature might need them
     let compId: Int32Array | null = null;
-    let comps: Array<{minX:number;minY:number;minZ:number;maxX:number;maxY:number;maxZ:number;dx:number;dy:number;dz:number;voxels:number}> = [];
+    let comps: Array<{id:number;minX:number;minY:number;minZ:number;maxX:number;maxY:number;maxZ:number;dx:number;dy:number;dz:number;voxels:number}> = [];
     let towerIdSet: Set<number> | null = null;
+    const roofStats = computeRoofStats(state, chars, FX, FY, FZ);
+    res.details.roof_mean = Math.round(roofStats.mean);
+    res.details.roof_p90 = Math.round(roofStats.p90);
 
     const ensureComps = () => {
       if (compId) return;
@@ -298,8 +512,20 @@ export function analyze(modelName: string, state: Uint8Array, chars: string, FX:
 
     const ensureTowers = (minHeight?: number, slenderMin?: number) => {
       ensureComps();
-      towerIdSet = detectTowersFromComps(comps, minHeight, slenderMin);
+      // Dynamic minimum: at least (roof_p90 + margin), where margin ~ 15% of total height or >= 2
+      const dynMin = Math.max(
+        minHeight ?? 0,
+        Math.round(roofStats.p90 + Math.max(2, Math.floor(FZ * 0.15)))
+      );
+      towerIdSet = detectTowersFromComps(comps, FZ, dynMin, slenderMin);
       res.details.tower_count = towerIdSet.size;
+      // Tower stats for scoring/debugging
+      let maxDz = 0, sumDz = 0;
+      let n = 0;
+      for (const c of comps) if (towerIdSet.has(c.id)) { maxDz = Math.max(maxDz, c.dz); sumDz += c.dz; n++; }
+      res.details.tower_max_dz = maxDz;
+      res.details.tower_avg_dz = n ? Math.round(sumDz / n) : 0;
+      res.details.tower_minHeight_req = dynMin;
     };
 
     for (const f of features) {
