@@ -1,6 +1,9 @@
 export interface GenerationConstraints {
   windowsFirstFloor?: number;
   stairs?: number;
+  footprintMaxPct?: number; // max ground footprint occupancy in percent (0..100)
+  slendernessMin?: number;  // min slenderness ratio: height / ((length+width)/2)
+  atrium?: boolean;         // require an internal vertical void (atrium)
 }
 
 export interface GenerationRandomness {

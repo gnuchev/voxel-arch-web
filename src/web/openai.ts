@@ -36,6 +36,9 @@ interface GenerationRequest {
   constraints?: {
     windowsFirstFloor?: number;  // ModernHouse: exact number of first-floor window panels
     stairs?: number;             // SeaVilla: exact number of stair columns
+    footprintMaxPct?: number;    // Max ground-plan footprint in percent (0..100). Smaller => tinier footprint.
+    slendernessMin?: number;     // Min slenderness: height / ((length+width)/2). Larger => more slender/tall relative to base.
+    atrium?: boolean;            // Require an internal vertical void spanning multiple slices.
   };
   randomness?: {
     seed?: number;
@@ -46,20 +49,30 @@ interface GenerationRequest {
 
 Rules:
 - If the user mentions counts, ALWAYS include an appropriate constraints field (e.g., "5 stairs" => { constraints: { stairs: 5 } }).
-- If the user OMITS size (length/width/height), CHOOSE dimensions that likely satisfy the constraints for the chosen model.
+- If the user asks for qualitative adjectives, translate them into sizes/constraints:
+  - tiny/small/compact => prefer smaller length/width and set constraints.footprintMaxPct in [15..35] depending on model scale.
+  - tall/vertical/high => increase height (stories). If explicit floors are given (e.g., 10 floors), set height accordingly; otherwise pick a tall but reasonable value for the model.
+  - slender/slim/narrow => include constraints.slendernessMin (e.g., 0.9..1.4 depending on how strong the request is) and keep plan small.
+  - wide/sprawling/large => choose larger length/width and omit footprintMaxPct.
+  - atrium/void/courtyard => include constraints.atrium = true.
+- If the user OMITS size (length/width/height), CHOOSE dimensions that satisfy counts and adjective-derived constraints.
 - Choose a model from [ModernHouse, SeaVilla, Escher] unless the user specifies another existing one.
 - Only include fields that are relevant. If you choose size, include the numbers you chose.
 
 Dimension heuristics (when not provided by user):
 - SeaVilla with stairs = S:
-  - length = max(12, 2*S + 8)
-  - width  = max(8,  S + 6)
-  - height = 4
-  Example: S=5 ->  length 18, width 11, height 4
+  base length = max(12, 2*S + 8)
+  base width  = max(8,  S + 6)
+  base height = 4
+  If adjectives apply:
+   - tiny => reduce base length/width by ~25% (but keep >= 8x6) and set footprintMaxPct in [20..30].
+   - tall => set height >= 8 unless explicitly provided by the user.
+   - slender => set slendernessMin in [1.0..1.4].
+   - atrium => set constraints.atrium = true.
 - ModernHouse with windowsFirstFloor = W:
-  - length = max(9,  Math.ceil(1.5*W) + 4)
-  - width  = max(9,  Math.ceil(1.5*W) + 4)
-  - height = 4
+  length = max(9,  Math.ceil(1.5*W) + 4)
+  width  = max(9,  Math.ceil(1.5*W) + 4)
+  height = 4 (unless the user asks otherwise with floors/stories)
 - Escher typically 2D: provide length,width and omit height or set height=1.
 
 Examples (return as JSON object only):
@@ -67,7 +80,10 @@ Examples (return as JSON object only):
 { "model": "ModernHouse", "length": 9, "width": 9, "height": 4, "constraints": { "windowsFirstFloor": 5 } }
 
 // "Sea villa 10x6x4 with 5 stairs"
-{ "model": "SeaVilla", "length": 10, "width": 6, "height": 4, "constraints": { "stairs": 5 } }`;
+{ "model": "SeaVilla", "length": 10, "width": 6, "height": 4, "constraints": { "stairs": 5 } }
+
+// "a tall tiny villa with 10 floors"
+{ "model": "SeaVilla", "height": 10, "constraints": { "footprintMaxPct": 25, "slendernessMin": 1.0 } }`;
 
   const body = {
     model,

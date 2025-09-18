@@ -76,6 +76,61 @@ function largestConnectedOnChar2D(state: Uint8Array, chars: string, FX: number, 
   return [largest, total];
 }
 
+// --- Generic feature analyzers ---
+function isSolidishChar(ch: string) {
+  return ch !== '.' && ch !== 'W';
+}
+
+export function computeFootprintPct(state: Uint8Array, chars: string, FX: number, FY: number, FZ: number): number {
+  let footprint = 0;
+  for (let y = 0; y < FY; y++) for (let x = 0; x < FX; x++) {
+    let solid = false;
+    for (let z = 0; z < FZ && !solid; z++) {
+      const ch = chars.charAt(state[idx(x,y,z,FX,FY)]);
+      if (isSolidishChar(ch)) solid = true;
+    }
+    if (solid) footprint++;
+  }
+  return Math.round((footprint / (FX * FY)) * 100);
+}
+
+export function computeSlenderness(FX: number, FY: number, FZ: number): number {
+  const meanPlan = (FX + FY) / 2;
+  return meanPlan > 0 ? (FZ / meanPlan) : 0;
+}
+
+export function detectAtrium(state: Uint8Array, chars: string, FX: number, FY: number, FZ: number): { present: boolean, slices: number } {
+  // Heuristic: find interior empty components ('.') that do NOT touch border on a slice,
+  // count how many slices have such a component above a small size. If >=3 slices -> atrium present.
+  const minSize = Math.max(6, Math.floor(0.02 * FX * FY));
+  let slices = 0;
+  for (let z = 0; z < FZ; z++) {
+    const seen = new Uint8Array(FX * FY);
+    const get = (x:number,y:number) => chars.charAt(state[idx(x,y,z,FX,FY)]) === '.';
+    for (let y = 0; y < FY; y++) {
+      for (let x = 0; x < FX; x++) {
+        const p = x + y * FX;
+        if (seen[p]) continue;
+        if (!get(x,y)) { seen[p]=1; continue; }
+        // BFS empty component; track border touch and size
+        let size = 0; let touchesBorder = false;
+        const q:number[] = [p]; seen[p]=1;
+        while (q.length) {
+          const cur = q.pop()!; size++;
+          const cx = cur % FX; const cy = (cur/FX)|0;
+          if (cx===0 || cy===0 || cx===FX-1 || cy===FY-1) touchesBorder = true;
+          const pushIf=(nx:number,ny:number)=>{
+            if (nx<0||ny<0||nx>=FX||ny>=FY) return; const pi=nx+ny*FX; if (seen[pi]) return; seen[pi]=1; if (get(nx,ny)) q.push(pi);
+          };
+          pushIf(cx+1,cy); pushIf(cx-1,cy); pushIf(cx,cy+1); pushIf(cx,cy-1);
+        }
+        if (!touchesBorder && size >= minSize) { slices++; x=FX; y=FY; break; }
+      }
+    }
+  }
+  return { present: slices >= Math.min(3, Math.max(1, Math.floor(FZ/3))), slices };
+}
+
 export function analyzeSeaVillaQuality(state: Uint8Array, chars: string, FX: number, FY: number, FZ: number): AnalyzerResult {
   const total = FX * FY * FZ;
   let solidish = 0;
@@ -206,6 +261,24 @@ export function analyze(modelName: string, state: Uint8Array, chars: string, FX:
     // Merge details
     Object.assign(res.details, q.details);
     res.ok = res.ok && q.ok;
+  }
+
+  // Generic constraints: footprint, slenderness, atrium
+  const footprintPct = computeFootprintPct(state, chars, FX, FY, FZ);
+  const slenderness = computeSlenderness(FX, FY, FZ);
+  const atr = detectAtrium(state, chars, FX, FY, FZ);
+  res.details.footprintPct = footprintPct;
+  res.details.slenderness = Number(slenderness.toFixed(2));
+  res.details.atrium = atr.present ? 1 : 0;
+  res.details.atriumSlices = atr.slices;
+  if (typeof constraints?.footprintMaxPct === 'number') {
+    if (footprintPct > constraints.footprintMaxPct) res.ok = false;
+  }
+  if (typeof constraints?.slendernessMin === 'number') {
+    if (slenderness < constraints.slendernessMin) res.ok = false;
+  }
+  if (constraints?.atrium === true) {
+    if (!atr.present) res.ok = false;
   }
 
   return res;

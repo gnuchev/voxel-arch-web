@@ -32,6 +32,18 @@ function constraintScore(details: Record<string, number>, r: Required<Generation
     const d = Math.abs((details.stairs ?? 0) - r.constraints.stairs);
     s += d;
   }
+  if (typeof r.constraints?.footprintMaxPct === 'number') {
+    const fp = details.footprintPct ?? 1000;
+    if (fp > r.constraints.footprintMaxPct) s += (fp - r.constraints.footprintMaxPct);
+  }
+  if (typeof r.constraints?.slendernessMin === 'number') {
+    const sl = typeof details.slenderness === 'number' ? details.slenderness : 0;
+    if (sl < r.constraints.slendernessMin) s += (r.constraints.slendernessMin - sl) * 10;
+  }
+  if (r.constraints?.atrium === true) {
+    const atrOk = (details.atrium ?? 0) > 0;
+    if (!atrOk) s += 20;
+  }
   return s;
 }
 
